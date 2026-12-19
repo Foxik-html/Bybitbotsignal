@@ -1,44 +1,87 @@
 """
-Сторож сигналов тактики BTC M15 H1-only (Bybit linear BTCUSDT).
+Сторож сигналов тактики BTC M15 H1-only (BTCUSDT, перпетуальные фьючерсы).
+Источник свечей: Binance USDT-M, запасные Bybit и OKX (порядок задаётся переменной SOURCES).
 Только оповещает в Telegram. Решение о входе принимает человек. Это не финансовый совет.
 Запуск раз в 15 минут (GitHub Actions). Секреты: TG_TOKEN, TG_CHAT_ID, (необязательно) DEPOSIT, MAX_LOT.
 """
-import os, sys, time, math
+import os, sys, math
 import requests
 import numpy as np
 import pandas as pd
 
 SYMBOL = "BTCUSDT"
-HOSTS = ["https://api.bybit.com", "https://api.bytick.com"]
+SOURCES = [s.strip() for s in (os.getenv("SOURCES") or "binance,bybit,okx").split(",") if s.strip()]
+BYBIT_HOSTS = ["https://api.bybit.com", "https://api.bytick.com"]
+TF = {
+    "15": dict(binance="15m", bybit="15", okx="15m"),
+    "60": dict(binance="1h", bybit="60", okx="1H"),
+    "240": dict(binance="4h", bybit="240", okx="4H"),
+}
 DEPOSIT = float(os.getenv("DEPOSIT") or 0)
 MAX_LOT = float(os.getenv("MAX_LOT") or 0.003)
 RISK = 0.02
 MIN_STOP = 0.005
 NEAR = 0.0015
 FEE_MAKER, FEE_TAKER = 0.0002, 0.00055
-MAX_AGE_MIN = 14
+# GitHub Actions часто запаздывает; повтор одного сигнала гасится файлом состояния
+MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN") or 29)
+STATE_FILE = os.getenv("STATE_FILE") or "state.txt"
 
 
-def fetch(interval, limit=200):
-    last = None
-    for host in HOSTS:
+def _get(url, params):
+    r = requests.get(url, params=params, timeout=20)
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    return r.json()
+
+
+def _frame(rows):
+    df = pd.DataFrame(rows, columns=["t", "o", "h", "l", "c", "v"])
+    df["t"] = pd.to_datetime(df["t"].astype("int64"), unit="ms", utc=True)
+    for k in "ohlcv":
+        df[k] = df[k].astype(float)
+    return df.sort_values("t").set_index("t")
+
+
+def fetch(src, tf, limit=200):
+    iv = TF[tf][src] if src in TF[tf] else None
+    if iv is None:
+        raise RuntimeError(f"неизвестный источник {src}")
+    if src == "binance":
+        js = _get("https://fapi.binance.com/fapi/v1/klines",
+                  dict(symbol=SYMBOL, interval=iv, limit=limit))
+        rows = [x[:6] for x in js]
+    elif src == "bybit":
+        js, last = None, None
+        for host in BYBIT_HOSTS:
+            try:
+                js = _get(host + "/v5/market/kline",
+                          dict(category="linear", symbol=SYMBOL, interval=iv, limit=limit))
+                break
+            except Exception as e:
+                last = f"{host}: {e}"
+        if js is None:
+            raise RuntimeError(last)
+        if js.get("retCode") != 0:
+            raise RuntimeError(js.get("retMsg"))
+        rows = [x[:6] for x in js["result"]["list"]]
+    else:  # okx
+        js = _get("https://www.okx.com/api/v5/market/candles",
+                  dict(instId="BTC-USDT-SWAP", bar=iv, limit=min(limit, 300)))
+        if js.get("code") != "0":
+            raise RuntimeError(js.get("msg"))
+        rows = [x[:6] for x in js["data"]]
+    return _frame(rows)
+
+
+def load():
+    errs = []
+    for src in SOURCES:
         try:
-            r = requests.get(host + "/v5/market/kline", timeout=20,
-                             params=dict(category="linear", symbol=SYMBOL, interval=interval, limit=limit))
-            if r.status_code != 200:
-                raise RuntimeError(f"HTTP {r.status_code}")
-            js = r.json()
-            if js.get("retCode") != 0:
-                raise RuntimeError(js.get("retMsg"))
-            rows = js["result"]["list"][::-1]
-            df = pd.DataFrame(rows, columns=["t", "o", "h", "l", "c", "v", "turn"])
-            df["t"] = pd.to_datetime(df["t"].astype("int64"), unit="ms", utc=True)
-            for k in "ohlcv":
-                df[k] = df[k].astype(float)
-            return df[["t", "o", "h", "l", "c", "v"]].set_index("t")
+            return src, fetch(src, "15"), fetch(src, "60"), fetch(src, "240", 100)
         except Exception as e:
-            last = f"{host}: {e}"
-    raise RuntimeError("Bybit недоступен: " + str(last))
+            errs.append(f"{src}: {e}")
+    raise RuntimeError("; ".join(errs))
 
 
 def psar(h, l, af0=0.02, step=0.02, afmax=0.2):
@@ -62,12 +105,30 @@ def closed(df, minutes, now):
     return df[df.index + pd.Timedelta(minutes=minutes) <= now]
 
 
-def analyze(m15, h1, h4, now, max_age=MAX_AGE_MIN):
-    m = closed(m15, 15, now)
-    if len(m) < 40:
-        return None
-    age = (now - (m.index[-1] + pd.Timedelta(minutes=15))).total_seconds() / 60
-    if age > max_age:
+def analyze(m15, h1, h4, now, max_age=MAX_AGE_MIN, src=""):
+    """Проверяет последние закрытые свечи M15 (запас на опоздание запуска).
+    Возвращает (текст, ключ свечи) или None."""
+    m_all = closed(m15, 15, now)
+    for k in range(max_age // 15 + 1):
+        m = m_all.iloc[:len(m_all) - k]
+        if len(m) < 40:
+            break
+        t_close = m.index[-1] + pd.Timedelta(minutes=15)
+        age = (now - t_close).total_seconds() / 60
+        if age > max_age:
+            break
+        msg = _eval(m, h1, h4, t_close, age, src)
+        if msg:
+            return msg, str(m.index[-1])
+    return None
+
+
+def _eval(m, h1, h4, t_close, age, src):
+    # тренд считаем только по закрытым свечам H1/H4 на момент закрытия этой свечи M15
+    h1 = closed(h1, 60, t_close)
+    if h4 is not None:
+        h4 = closed(h4, 240, t_close)
+    if len(h1) < 30:
         return None
     s1, u1 = psar(h1.h.values, h1.l.values)
     trend_up = bool(u1[-1]); sar_h1 = s1[-1]
@@ -121,6 +182,8 @@ def analyze(m15, h1, h4, now, max_age=MAX_AGE_MIN):
         f"Стоп: {stop:.1f}  ({dist:.0f} п., {dist / entry:.2%})",
         f"Тейк 4R: {tp4:.1f}   (3R: {tp3:.1f})",
     ]
+    if age > 14:
+        lines.append(f"Сигнал с опозданием {age:.0f} мин: проверьте, не ушла ли цена от входа.")
     if DEPOSIT > 0:
         vol = math.floor(DEPOSIT * RISK / dist * 1000) / 1000
         cap = " (потолок)" if vol > MAX_LOT else ""
@@ -130,32 +193,65 @@ def analyze(m15, h1, h4, now, max_age=MAX_AGE_MIN):
         else:
             loss = vol * dist + vol * entry * (FEE_MAKER + FEE_TAKER)
             lines.append(f"Объём: {vol:.3f} BTC{cap}. Убыток по стопу с комиссиями ~${loss:.2f} ({loss / DEPOSIT:.1%} депозита)")
+    if src:
+        lines.append(f"Данные: {src}. Сверьте уровни и цену на графике своей биржи.")
     lines.append("Проверьте вручную: сильный уровень на пути к тейку, лимит 3 сделки/день, стоп на день после 2 минусов. Это не финансовый совет.")
     return "\n".join(lines)
 
 
 def tg(text):
+    """Возвращает True, если сообщение доставлено (или токенов нет и текст просто выведен)."""
     token, chat = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT_ID")
     if not token or not chat:
-        print(text); print("(TG_TOKEN/TG_CHAT_ID не заданы)"); return
-    r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", data=dict(chat_id=chat, text=text), timeout=20)
+        print(text); print("(TG_TOKEN/TG_CHAT_ID не заданы)"); return True
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", data=dict(chat_id=chat, text=text), timeout=20)
+    except Exception as e:
+        print("Telegram: ошибка", e); return False
     print("Telegram:", r.status_code, r.text[:200])
+    return r.status_code == 200
+
+
+def read_state():
+    try:
+        with open(STATE_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def write_state(key):
+    try:
+        with open(STATE_FILE, "w") as f:
+            f.write(key)
+    except OSError as e:
+        print("Не удалось записать состояние:", e)
 
 
 if __name__ == "__main__":
-    if os.getenv("TEST") == "1":
-        tg("Тест: бот-сторож H1-only запущен и пишет в Telegram.")
+    test = os.getenv("TEST") == "1"
+    if test and not tg("Тест: бот-сторож H1-only запущен и пишет в Telegram."):
+        sys.exit(1)
     try:
-        m15 = fetch("15"); h1 = fetch("60"); h4 = fetch("240", 100)
+        src, m15, h1, h4 = load()
     except Exception as e:
         print("ОШИБКА:", e)
-        if os.getenv("TEST") == "1":
-            tg("Тест: Bybit с этого сервера недоступен: " + str(e))
+        if test:
+            tg("Тест: рыночные данные недоступны с этого сервера: " + str(e))
         sys.exit(1)
     now = pd.Timestamp.now(tz="UTC")
-    print("Последняя цена:", m15.c.iloc[-1], "| сейчас UTC:", now)
-    msg = analyze(m15, h1, h4, now)
-    if msg:
-        tg(msg)
-    else:
+    print("Источник:", src, "| последняя цена:", m15.c.iloc[-1], "| сейчас UTC:", now)
+    if test:
+        tg(f"Тест: данные получены, источник {src}, цена {m15.c.iloc[-1]:.1f}")
+    res = analyze(m15, h1, h4, now, src=src)
+    if not res:
         print("Сигнала нет")
+        sys.exit(0)
+    msg, key = res
+    if read_state() == key:
+        print("Сигнал по этой свече уже отправлен")
+        sys.exit(0)
+    if tg(msg):
+        write_state(key)
+    else:
+        sys.exit(1)
