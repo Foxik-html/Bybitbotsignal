@@ -1,0 +1,25 @@
+name: signal
+on:
+  schedule:
+    - cron: "2,17,32,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "1 = отправить тестовое сообщение"
+        default: "0"
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pandas numpy requests
+      - run: python bot.py
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          DEPOSIT: ${{ secrets.DEPOSIT }}
+          MAX_LOT: ${{ secrets.MAX_LOT }}
+          TEST: ${{ github.event.inputs.test }}
